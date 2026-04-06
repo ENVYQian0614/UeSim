@@ -1,0 +1,21 @@
+# UE5 build artifacts
+Binaries/
+Intermediate/
+DerivedDataCache/
+Saved/
+Build/
+
+# IDE project files (locally generated)
+.idea/
+.vs/
+.vscode/
+*.sln
+*.xcworkspace/
+
+# OS files
+.DS_Store
+Thumbs.db
+
+# Compiled shaders
+*.ush.hlsl
+*.usf.hlsl
