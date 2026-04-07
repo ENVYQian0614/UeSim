@@ -8,9 +8,42 @@ public class UeSim : ModuleRules
 	{
 		PCHUsage = PCHUsageMode.UseExplicitOrSharedPCHs;
 	
-		PublicDependencyModuleNames.AddRange(new string[] { "Core", "CoreUObject", "Engine", "InputCore", "EnhancedInput" });
+		PublicDependencyModuleNames.AddRange(new string[]
+		{
+			"Core",
+			"CoreUObject",
+			"Engine",
+			"InputCore",
+			"EnhancedInput"
+		});
 
-		PrivateDependencyModuleNames.AddRange(new string[] {  });
+		PrivateDependencyModuleNames.AddRange(new string[]
+		{
+			"ImageWrapper",
+			"Json",
+			"JsonUtilities",
+			"Projects",
+			"RenderCore",
+			"RHI"
+		});
+
+		PrivateIncludePaths.AddRange(new string[]
+		{
+			"UeSim",
+			"UeSim/Player",
+			"UeSim/Recording"
+		});
+
+		if (Target.Platform == UnrealTargetPlatform.Mac)
+		{
+			PublicFrameworks.AddRange(new string[]
+			{
+				"AVFoundation",
+				"CoreMedia",
+				"CoreVideo",
+				"Foundation"
+			});
+		}
 
 		// Uncomment if you are using Slate UI
 		// PrivateDependencyModuleNames.AddRange(new string[] { "Slate", "SlateCore" });

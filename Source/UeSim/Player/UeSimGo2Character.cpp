@@ -13,6 +13,7 @@
 #include "InputCoreTypes.h"
 #include "InputMappingContext.h"
 #include "Engine/StaticMesh.h"
+#include "Recording/Go2EpisodeRecorderComponent.h"
 
 AUeSimGo2Character::AUeSimGo2Character()
 {
@@ -41,6 +42,8 @@ AUeSimGo2Character::AUeSimGo2Character()
 	Go2BodyMesh->SetRelativeLocation(FVector(0.0f, 0.0f, -28.0f));
 	Go2BodyMesh->SetRelativeRotation(FRotator::ZeroRotator);
 	Go2BodyMesh->SetRelativeScale3D(FVector(1.0f));
+
+	EpisodeRecorder = CreateDefaultSubobject<UGo2EpisodeRecorderComponent>(TEXT("EpisodeRecorder"));
 
 	CameraPivot = CreateDefaultSubobject<USceneComponent>(TEXT("CameraPivot"));
 	CameraPivot->SetupAttachment(GetRootComponent());
@@ -290,6 +293,49 @@ void AUeSimGo2Character::SetCameraFov(EGo2CameraDirection Direction, float NewFo
 	{
 		Camera->SetFieldOfView(ClampedFov);
 	}
+}
+
+UCameraComponent* AUeSimGo2Character::GetFrontCamera() const
+{
+	return FrontCamera;
+}
+
+UCameraComponent* AUeSimGo2Character::GetRearCamera() const
+{
+	return RearCamera;
+}
+
+UCameraComponent* AUeSimGo2Character::GetLeftCamera() const
+{
+	return LeftCamera;
+}
+
+UCameraComponent* AUeSimGo2Character::GetRightCamera() const
+{
+	return RightCamera;
+}
+
+EGo2ViewMode AUeSimGo2Character::GetViewMode() const
+{
+	return ActiveViewMode;
+}
+
+bool AUeSimGo2Character::StartEpisodeRecording(const FString& SceneDescription)
+{
+	return EpisodeRecorder ? EpisodeRecorder->StartRecording(SceneDescription) : false;
+}
+
+void AUeSimGo2Character::StopEpisodeRecording()
+{
+	if (EpisodeRecorder)
+	{
+		EpisodeRecorder->StopRecording();
+	}
+}
+
+bool AUeSimGo2Character::IsEpisodeRecording() const
+{
+	return EpisodeRecorder && EpisodeRecorder->IsRecording();
 }
 
 void AUeSimGo2Character::HandleMoveForward(const FInputActionValue& Value)

@@ -6,6 +6,7 @@
 #include "UeSimGo2Character.generated.h"
 
 class UCameraComponent;
+class UGo2EpisodeRecorderComponent;
 class UInputAction;
 class UInputMappingContext;
 class USceneComponent;
@@ -58,9 +59,36 @@ public:
 	UFUNCTION(BlueprintCallable, Category = "Go2|Camera")
 	void SetCameraFov(EGo2CameraDirection Direction, float NewFov);
 
+	UFUNCTION(BlueprintPure, Category = "Go2|Camera")
+	UCameraComponent* GetFrontCamera() const;
+
+	UFUNCTION(BlueprintPure, Category = "Go2|Camera")
+	UCameraComponent* GetRearCamera() const;
+
+	UFUNCTION(BlueprintPure, Category = "Go2|Camera")
+	UCameraComponent* GetLeftCamera() const;
+
+	UFUNCTION(BlueprintPure, Category = "Go2|Camera")
+	UCameraComponent* GetRightCamera() const;
+
+	UFUNCTION(BlueprintPure, Category = "Go2|Camera")
+	EGo2ViewMode GetViewMode() const;
+
+	UFUNCTION(BlueprintCallable, Category = "Go2|Recording")
+	bool StartEpisodeRecording(const FString& SceneDescription = TEXT(""));
+
+	UFUNCTION(BlueprintCallable, Category = "Go2|Recording")
+	void StopEpisodeRecording();
+
+	UFUNCTION(BlueprintPure, Category = "Go2|Recording")
+	bool IsEpisodeRecording() const;
+
 protected:
 	UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category = "Go2")
 	TObjectPtr<UStaticMeshComponent> Go2BodyMesh;
+
+	UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category = "Go2|Recording")
+	TObjectPtr<UGo2EpisodeRecorderComponent> EpisodeRecorder;
 
 	UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category = "Go2|Camera")
 	TObjectPtr<USceneComponent> CameraPivot;
