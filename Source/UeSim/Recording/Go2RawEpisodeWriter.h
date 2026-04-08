@@ -3,16 +3,15 @@
 #include "CoreMinimal.h"
 
 class FArchive;
-class FGo2RgbVideoWriter;
 
 struct FGo2EpisodeWriterConfig
 {
 	FString OutputDirectory;
 	FString SceneDescription;
 	int32 EpisodeIndex = INDEX_NONE;
-	int32 CaptureWidth = 320;
-	int32 CaptureHeight = 240;
-	int32 FramesPerSecond = 5;
+	int32 CaptureWidth = 640;
+	int32 CaptureHeight = 480;
+	int32 FramesPerSecond = 10;
 	TArray<FString> CameraNames;
 };
 
@@ -33,12 +32,13 @@ public:
 
 private:
 	bool WriteJsonLine(FArchive& Archive, const TSharedRef<FJsonObject>& Object) const;
+	FString BuildRgbPngPath(const FString& CameraName, int64 FrameIndex) const;
 	FString BuildDepthPngPath(const FString& CameraName, int64 FrameIndex) const;
 
 	FGo2EpisodeWriterConfig Config;
 	TUniquePtr<FArchive> FramesArchive;
 	TUniquePtr<FArchive> EventsArchive;
-	TMap<FString, TUniquePtr<FGo2RgbVideoWriter>> RgbWriters;
+	TMap<FString, FString> RgbDirectories;
 	TMap<FString, FString> DepthDirectories;
 	bool bInitialized = false;
 };

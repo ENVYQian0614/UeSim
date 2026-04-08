@@ -6,7 +6,6 @@
 #include "Misc/FileHelper.h"
 #include "Misc/Paths.h"
 #include "Policies/CondensedJsonPrintPolicy.h"
-#include "Recording/Go2RgbVideoWriter.h"
 #include "Serialization/JsonSerializer.h"
 #include "Serialization/JsonWriter.h"
 
@@ -34,20 +33,13 @@ bool FGo2RawEpisodeWriter::Initialize(const FGo2EpisodeWriterConfig& InConfig)
 
 	for (const FString& CameraName : Config.CameraNames)
 	{
+		const FString RgbDirectory = FPaths::Combine(Config.OutputDirectory, TEXT("rgb"), CameraName);
+		IFileManager::Get().MakeDirectory(*RgbDirectory, true);
+		RgbDirectories.Add(CameraName, RgbDirectory);
+
 		const FString DepthDirectory = FPaths::Combine(Config.OutputDirectory, TEXT("depth"), CameraName);
 		IFileManager::Get().MakeDirectory(*DepthDirectory, true);
 		DepthDirectories.Add(CameraName, DepthDirectory);
-
-		TUniquePtr<FGo2RgbVideoWriter> Writer = MakeUnique<FGo2RgbVideoWriter>();
-		const FString VideoPath = FPaths::Combine(Config.OutputDirectory, TEXT("rgb"), FString::Printf(TEXT("%s.mp4"), *CameraName));
-		if (Writer->Initialize(VideoPath, Config.CaptureWidth, Config.CaptureHeight, Config.FramesPerSecond))
-		{
-			RgbWriters.Add(CameraName, MoveTemp(Writer));
-		}
-		else
-		{
-			UE_LOG(LogTemp, Warning, TEXT("Failed to initialize RGB writer for %s. RGB video will be skipped for this camera."), *CameraName);
-		}
 	}
 
 	bInitialized = true;
@@ -72,15 +64,24 @@ void FGo2RawEpisodeWriter::AppendEvent(const TSharedRef<FJsonObject>& EventObjec
 
 bool FGo2RawEpisodeWriter::AppendRgbFrame(const FString& CameraName, const TArray<FColor>& Pixels, int64 FrameIndex)
 {
-	if (!bInitialized)
+	if (!bInitialized || Pixels.Num() != Config.CaptureWidth * Config.CaptureHeight)
 	{
 		return false;
 	}
-	if (TUniquePtr<FGo2RgbVideoWriter>* Writer = RgbWriters.Find(CameraName))
+
+	IImageWrapperModule& ImageWrapperModule = FModuleManager::LoadModuleChecked<IImageWrapperModule>(TEXT("ImageWrapper"));
+	TSharedPtr<IImageWrapper> ImageWrapper = ImageWrapperModule.CreateImageWrapper(EImageFormat::PNG);
+	if (!ImageWrapper.IsValid())
 	{
-		return (*Writer)->WriteFrame(Pixels, FrameIndex);
+		return false;
 	}
-	return false;
+	if (!ImageWrapper->SetRaw(Pixels.GetData(), Pixels.Num() * sizeof(FColor), Config.CaptureWidth, Config.CaptureHeight, ERGBFormat::BGRA, 8))
+	{
+		return false;
+	}
+
+	const TArray64<uint8>& Compressed = ImageWrapper->GetCompressed();
+	return FFileHelper::SaveArrayToFile(Compressed, *BuildRgbPngPath(CameraName, FrameIndex));
 }
 
 bool FGo2RawEpisodeWriter::AppendDepthFrame(const FString& CameraName, const TArray<uint16>& Pixels, int32 Width, int32 Height, int64 FrameIndex)
@@ -126,13 +127,9 @@ void FGo2RawEpisodeWriter::Finalize()
 		return;
 	}
 
-	for (TPair<FString, TUniquePtr<FGo2RgbVideoWriter>>& Pair : RgbWriters)
-	{
-		Pair.Value->Finalize();
-	}
-	RgbWriters.Empty();
 	FramesArchive.Reset();
 	EventsArchive.Reset();
+	RgbDirectories.Empty();
 	DepthDirectories.Empty();
 	bInitialized = false;
 }
@@ -162,4 +159,10 @@ FString FGo2RawEpisodeWriter::BuildDepthPngPath(const FString& CameraName, int64
 {
 	const FString* DepthDirectory = DepthDirectories.Find(CameraName);
 	return DepthDirectory ? FPaths::Combine(*DepthDirectory, FString::Printf(TEXT("%05lld.png"), FrameIndex)) : FString();
+}
+
+FString FGo2RawEpisodeWriter::BuildRgbPngPath(const FString& CameraName, int64 FrameIndex) const
+{
+	const FString* RgbDirectory = RgbDirectories.Find(CameraName);
+	return RgbDirectory ? FPaths::Combine(*RgbDirectory, FString::Printf(TEXT("%05lld.png"), FrameIndex)) : FString();
 }

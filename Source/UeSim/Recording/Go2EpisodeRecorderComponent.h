@@ -36,13 +36,13 @@ protected:
 	FString DefaultSceneDescription = TEXT("scene_description0");
 
 	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Go2|Recording", meta = (ClampMin = "1.0"))
-	float SampleRateHz = 5.0f;
+	float SampleRateHz = 10.0f;
 
 	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Go2|Recording", meta = (ClampMin = "1"))
-	int32 CaptureWidth = 320;
+	int32 CaptureWidth = 640;
 
 	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Go2|Recording", meta = (ClampMin = "1"))
-	int32 CaptureHeight = 240;
+	int32 CaptureHeight = 480;
 
 	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Go2|Recording")
 	bool bRecordRgb = true;
