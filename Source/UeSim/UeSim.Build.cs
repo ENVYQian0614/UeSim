@@ -24,7 +24,9 @@ public class UeSim : ModuleRules
 			"JsonUtilities",
 			"Projects",
 			"RenderCore",
-			"RHI"
+			"RHI",
+			"Slate",
+			"SlateCore"
 		});
 
 		PrivateIncludePaths.AddRange(new string[]

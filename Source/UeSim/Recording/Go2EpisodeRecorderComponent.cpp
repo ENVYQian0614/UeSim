@@ -40,18 +40,10 @@ UGo2EpisodeRecorderComponent::UGo2EpisodeRecorderComponent()
 	PrimaryComponentTick.bStartWithTickEnabled = true;
 }
 
-void UGo2EpisodeRecorderComponent::BeginPlay()
-{
-	Super::BeginPlay();
-	if (bAutoStartRecording)
-	{
-		StartRecording();
-	}
-}
-
 void UGo2EpisodeRecorderComponent::EndPlay(const EEndPlayReason::Type EndPlayReason)
 {
 	StopRecording();
+	ResetCaptureSetup();
 	Super::EndPlay(EndPlayReason);
 }
 
@@ -79,11 +71,15 @@ bool UGo2EpisodeRecorderComponent::StartRecording(const FString& InSceneDescript
 		return true;
 	}
 
+	OutputDirectory.Reset();
+
 	AUeSimGo2Character* Character = GetGo2Character();
 	if (!Character || !GetWorld())
 	{
 		return false;
 	}
+
+	ResetCaptureSetup();
 
 	UGameInstance* GameInstance = GetWorld()->GetGameInstance();
 	UGo2DatasetRecorderSubsystem* RecorderSubsystem = GameInstance ? GameInstance->GetSubsystem<UGo2DatasetRecorderSubsystem>() : nullptr;
@@ -104,8 +100,10 @@ bool UGo2EpisodeRecorderComponent::StartRecording(const FString& InSceneDescript
 	Config.CaptureHeight = CaptureHeight;
 	Config.FramesPerSecond = GetFramesPerSecond();
 	Config.CameraNames = GetCameraNames();
+	OutputDirectory = Config.OutputDirectory;
 	if (!RawWriter->Initialize(Config))
 	{
+		OutputDirectory.Reset();
 		RawWriter.Reset();
 		return false;
 	}
@@ -142,6 +140,52 @@ void UGo2EpisodeRecorderComponent::StopRecording()
 bool UGo2EpisodeRecorderComponent::IsRecording() const
 {
 	return bRecording;
+}
+
+void UGo2EpisodeRecorderComponent::ApplyCaptureSettings(int32 InFramesPerSecond, int32 InCaptureWidth, int32 InCaptureHeight)
+{
+	SampleRateHz = FMath::Max(InFramesPerSecond, 1);
+	CaptureWidth = FMath::Max(InCaptureWidth, 1);
+	CaptureHeight = FMath::Max(InCaptureHeight, 1);
+}
+
+int64 UGo2EpisodeRecorderComponent::GetCurrentFrameIndex() const
+{
+	return FrameIndex;
+}
+
+FString UGo2EpisodeRecorderComponent::GetRecordingOutputDirectory() const
+{
+	return OutputDirectory;
+}
+
+void UGo2EpisodeRecorderComponent::DiscardRecording()
+{
+	if (!bRecording && OutputDirectory.IsEmpty())
+	{
+		return;
+	}
+
+	if (RawWriter)
+	{
+		RawWriter->Finalize();
+		RawWriter.Reset();
+	}
+
+	const FString DirectoryToDelete = OutputDirectory;
+	OutputDirectory.Reset();
+	bRecording = false;
+	SampleAccumulator = 0.0f;
+	FrameIndex = 0;
+	EpisodeIndex = INDEX_NONE;
+	SceneDescription.Reset();
+	PreviousViewMode.Reset();
+	bPreviousFalling = false;
+
+	if (!DirectoryToDelete.IsEmpty())
+	{
+		IFileManager::Get().DeleteDirectory(*DirectoryToDelete, false, true);
+	}
 }
 
 AUeSimGo2Character* UGo2EpisodeRecorderComponent::GetGo2Character() const
@@ -195,6 +239,30 @@ bool UGo2EpisodeRecorderComponent::EnsureCaptureSetup()
 	}
 
 	return true;
+}
+
+void UGo2EpisodeRecorderComponent::ResetCaptureSetup()
+{
+	for (TPair<FString, TObjectPtr<USceneCaptureComponent2D>>& Pair : RgbCaptures)
+	{
+		if (Pair.Value)
+		{
+			Pair.Value->DestroyComponent();
+		}
+	}
+
+	for (TPair<FString, TObjectPtr<USceneCaptureComponent2D>>& Pair : DepthCaptures)
+	{
+		if (Pair.Value)
+		{
+			Pair.Value->DestroyComponent();
+		}
+	}
+
+	RgbCaptures.Empty();
+	DepthCaptures.Empty();
+	RgbTargets.Empty();
+	DepthTargets.Empty();
 }
 
 void UGo2EpisodeRecorderComponent::ConfigureCaptureComponent(USceneCaptureComponent2D* CaptureComponent, UCameraComponent* SourceCamera, UTextureRenderTarget2D* RenderTarget) const

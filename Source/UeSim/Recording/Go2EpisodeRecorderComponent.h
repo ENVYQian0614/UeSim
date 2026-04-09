@@ -18,7 +18,6 @@ class UESIM_API UGo2EpisodeRecorderComponent : public UActorComponent
 public:
 	UGo2EpisodeRecorderComponent();
 
-	virtual void BeginPlay() override;
 	virtual void EndPlay(const EEndPlayReason::Type EndPlayReason) override;
 	virtual void TickComponent(float DeltaTime, ELevelTick TickType, FActorComponentTickFunction* ThisTickFunction) override;
 
@@ -30,6 +29,18 @@ public:
 
 	UFUNCTION(BlueprintPure, Category = "Go2|Recording")
 	bool IsRecording() const;
+
+	UFUNCTION(BlueprintCallable, Category = "Go2|Recording")
+	void ApplyCaptureSettings(int32 InFramesPerSecond, int32 InCaptureWidth, int32 InCaptureHeight);
+
+	UFUNCTION(BlueprintPure, Category = "Go2|Recording")
+	int64 GetCurrentFrameIndex() const;
+
+	UFUNCTION(BlueprintPure, Category = "Go2|Recording")
+	FString GetRecordingOutputDirectory() const;
+
+	UFUNCTION(BlueprintCallable, Category = "Go2|Recording")
+	void DiscardRecording();
 
 protected:
 	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Go2|Recording")
@@ -50,12 +61,10 @@ protected:
 	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Go2|Recording")
 	bool bRecordDepth = true;
 
-	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Go2|Recording")
-	bool bAutoStartRecording = true;
-
 private:
 	AUeSimGo2Character* GetGo2Character() const;
 	bool EnsureCaptureSetup();
+	void ResetCaptureSetup();
 	void ConfigureCaptureComponent(USceneCaptureComponent2D* CaptureComponent, UCameraComponent* SourceCamera, UTextureRenderTarget2D* RenderTarget) const;
 	void CaptureSample();
 	void AppendEvent(const FString& EventType, const TSharedPtr<FJsonObject>& Payload = nullptr);
@@ -75,6 +84,7 @@ private:
 	bool bRecording = false;
 	bool bPreviousFalling = false;
 	FString PreviousViewMode;
+	FString OutputDirectory;
 	TUniquePtr<FGo2RawEpisodeWriter> RawWriter;
 	TMap<FString, TObjectPtr<USceneCaptureComponent2D>> RgbCaptures;
 	TMap<FString, TObjectPtr<USceneCaptureComponent2D>> DepthCaptures;
