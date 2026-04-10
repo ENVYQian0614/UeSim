@@ -9,8 +9,14 @@
 #include "HAL/PlatformTime.h"
 #include "Recording/Go2DatasetRecorderSubsystem.h"
 #include "Recording/Go2RawEpisodeWriter.h"
+#include "RenderingThread.h"
+#include "RHIGPUReadback.h"
 #include "Serialization/JsonTypes.h"
+#include "TextureResource.h"
 #include "UeSimGo2Character.h"
+
+DECLARE_LOG_CATEGORY_EXTERN(LogGo2Recorder, Log, All);
+DEFINE_LOG_CATEGORY(LogGo2Recorder);
 
 namespace
 {
@@ -55,11 +61,27 @@ void UGo2EpisodeRecorderComponent::TickComponent(float DeltaTime, ELevelTick Tic
 		return;
 	}
 
+	// Poll async GPU readbacks — hand completed data to the writer's background tasks.
+	PollReadbacks();
+
+	// Periodically reap finished write tasks to free memory.
+	if (RawWriter)
+	{
+		RawWriter->ReapCompletedTasks();
+	}
+
+	// Dispatch queued captures from a previous BeginSample (temporal distribution).
+	if (CaptureQueue.Num() > 0)
+	{
+		DispatchQueuedCaptures();
+	}
+
+	// Begin a new sample when the interval has elapsed and no captures are still queued.
 	SampleAccumulator += DeltaTime;
 	const float SampleInterval = GetSampleInterval();
-	if (SampleAccumulator >= SampleInterval)
+	if (SampleAccumulator >= SampleInterval && CaptureQueue.Num() == 0)
 	{
-		CaptureSample();
+		BeginSample();
 		SampleAccumulator = 0.0f;
 	}
 }
@@ -125,8 +147,13 @@ void UGo2EpisodeRecorderComponent::StopRecording()
 	}
 
 	AppendEvent(TEXT("episode_stopped"));
+
+	// Drain all async GPU readbacks and background write tasks.
+	FlushReadbacks();
+
 	if (RawWriter)
 	{
+		RawWriter->FlushPendingWrites();
 		RawWriter->WriteEpisodeMeta(BuildEpisodeMeta());
 		RawWriter->Finalize();
 		RawWriter.Reset();
@@ -166,8 +193,16 @@ void UGo2EpisodeRecorderComponent::DiscardRecording()
 		return;
 	}
 
+	// Cancel pending readbacks without processing.
+	for (FGo2PendingReadback& Pending : PendingReadbacks)
+	{
+		delete Pending.Readback;
+	}
+	PendingReadbacks.Empty();
+
 	if (RawWriter)
 	{
+		RawWriter->FlushPendingWrites();
 		RawWriter->Finalize();
 		RawWriter.Reset();
 	}
@@ -218,7 +253,7 @@ bool UGo2EpisodeRecorderComponent::EnsureCaptureSetup()
 				return false;
 			}
 
-			ConfigureCaptureComponent(Capture, SourceCamera, Target);
+			ConfigureCaptureComponent(Capture, SourceCamera, Target, false);
 			RgbTargets.Add(CameraName, Target);
 			RgbCaptures.Add(CameraName, Capture);
 		}
@@ -232,7 +267,7 @@ bool UGo2EpisodeRecorderComponent::EnsureCaptureSetup()
 				return false;
 			}
 
-			ConfigureCaptureComponent(Capture, SourceCamera, Target);
+			ConfigureCaptureComponent(Capture, SourceCamera, Target, true);
 			DepthTargets.Add(CameraName, Target);
 			DepthCaptures.Add(CameraName, Capture);
 		}
@@ -265,19 +300,55 @@ void UGo2EpisodeRecorderComponent::ResetCaptureSetup()
 	DepthTargets.Empty();
 }
 
-void UGo2EpisodeRecorderComponent::ConfigureCaptureComponent(USceneCaptureComponent2D* CaptureComponent, UCameraComponent* SourceCamera, UTextureRenderTarget2D* RenderTarget) const
+void UGo2EpisodeRecorderComponent::ConfigureCaptureComponent(USceneCaptureComponent2D* CaptureComponent, UCameraComponent* SourceCamera, UTextureRenderTarget2D* RenderTarget, bool bIsDepth) const
 {
 	CaptureComponent->TextureTarget = RenderTarget;
-	CaptureComponent->CaptureSource = RenderTarget->RenderTargetFormat == RTF_RGBA8 ? ESceneCaptureSource::SCS_FinalColorLDR : ESceneCaptureSource::SCS_SceneDepth;
+	CaptureComponent->CaptureSource = bIsDepth ? ESceneCaptureSource::SCS_SceneDepth : ESceneCaptureSource::SCS_FinalColorLDR;
 	CaptureComponent->bCaptureEveryFrame = false;
 	CaptureComponent->bCaptureOnMovement = false;
 	CaptureComponent->PrimitiveRenderMode = ESceneCapturePrimitiveRenderMode::PRM_RenderScenePrimitives;
 	CaptureComponent->SetRelativeLocation(FVector::ZeroVector);
 	CaptureComponent->SetRelativeRotation(FRotator::ZeroRotator);
 	CaptureComponent->FOVAngle = SourceCamera->FieldOfView;
+
+	// Disable expensive rendering features for captures to reduce GPU cost.
+	FEngineShowFlags& Flags = CaptureComponent->ShowFlags;
+
+	if (bIsDepth)
+	{
+		// Depth only needs geometry — disable all lighting and post-processing.
+		Flags.SetLighting(false);
+		Flags.SetPostProcessing(false);
+		Flags.SetDynamicShadows(false);
+		Flags.SetContactShadows(false);
+		Flags.SetTranslucency(false);
+		Flags.SetDecals(false);
+		Flags.SetReflectionEnvironment(false);
+	}
+
+	// Disable expensive effects for both RGB and Depth captures.
+	Flags.SetMotionBlur(false);
+	Flags.SetBloom(false);
+	Flags.SetEyeAdaptation(false);
+	Flags.SetTemporalAA(false);
+	Flags.SetScreenSpaceReflections(false);
+	Flags.SetAmbientOcclusion(false);
+	Flags.SetVolumetricFog(false);
+	Flags.SetLensFlares(false);
+	Flags.SetVignette(false);
+	Flags.SetGrain(false);
+	Flags.SetScreenPercentage(false);
+	Flags.SetToneCurve(false);
+
+	// Disable raytracing for captures — avoids RT acceleration structure traversal per view.
+	CaptureComponent->PostProcessSettings.bOverride_DynamicGlobalIlluminationMethod = true;
+	CaptureComponent->PostProcessSettings.DynamicGlobalIlluminationMethod = EDynamicGlobalIlluminationMethod::None;
+	CaptureComponent->PostProcessSettings.bOverride_ReflectionMethod = true;
+	CaptureComponent->PostProcessSettings.ReflectionMethod = EReflectionMethod::None;
+	CaptureComponent->PostProcessBlendWeight = 1.0f;
 }
 
-void UGo2EpisodeRecorderComponent::CaptureSample()
+void UGo2EpisodeRecorderComponent::BeginSample()
 {
 	AUeSimGo2Character* Character = GetGo2Character();
 	if (!Character || !RawWriter)
@@ -285,21 +356,21 @@ void UGo2EpisodeRecorderComponent::CaptureSample()
 		return;
 	}
 
-	for (const FString& CameraName : GetCameraNames())
+	// Backpressure: skip this sample if too many readbacks are still in flight.
+	if (PendingReadbacks.Num() >= MaxPendingReadbacks)
 	{
-		UCameraComponent* SourceCamera = ResolveSourceCamera(Character, CameraName);
-		if (USceneCaptureComponent2D* Capture = RgbCaptures.FindRef(CameraName))
-		{
-			Capture->FOVAngle = SourceCamera->FieldOfView;
-			Capture->CaptureScene();
-		}
-		if (USceneCaptureComponent2D* Capture = DepthCaptures.FindRef(CameraName))
-		{
-			Capture->FOVAngle = SourceCamera->FieldOfView;
-			Capture->CaptureScene();
-		}
+		UE_LOG(LogGo2Recorder, Warning, TEXT("Skipping frame %lld — %d readbacks pending (limit %d)"), FrameIndex, PendingReadbacks.Num(), MaxPendingReadbacks);
+		return;
 	}
 
+	// Also check writer queue depth.
+	if (RawWriter->GetPendingTaskCount() >= FGo2RawEpisodeWriter::MaxPendingTasks)
+	{
+		UE_LOG(LogGo2Recorder, Warning, TEXT("Skipping frame %lld — %d write tasks pending (limit %d)"), FrameIndex, RawWriter->GetPendingTaskCount(), FGo2RawEpisodeWriter::MaxPendingTasks);
+		return;
+	}
+
+	// Event tracking (view mode changes, jump events).
 	const FString CurrentViewMode = GetViewModeString();
 	if (FrameIndex > 0 && CurrentViewMode != PreviousViewMode)
 	{
@@ -316,6 +387,7 @@ void UGo2EpisodeRecorderComponent::CaptureSample()
 	}
 	bPreviousFalling = bIsFalling;
 
+	// Build per-frame metadata JSON — captured once at sample start.
 	TSharedRef<FJsonObject> FrameObject = MakeShared<FJsonObject>();
 	FrameObject->SetNumberField(TEXT("episode_index"), EpisodeIndex);
 	FrameObject->SetNumberField(TEXT("frame_index"), FrameIndex);
@@ -331,46 +403,207 @@ void UGo2EpisodeRecorderComponent::CaptureSample()
 			FrameObject->SetArrayField(FString::Printf(TEXT("camera_pose_%s"), *CameraName), BuildPoseArray(CameraComponent->GetComponentTransform()));
 			FrameObject->SetArrayField(FString::Printf(TEXT("K_%s"), *CameraName), BuildIntrinsicArray(CameraComponent));
 		}
+	}
 
+	RawWriter->AppendFrame(FrameObject);
+
+	// Populate the capture queue — these will be dispatched over multiple ticks.
+	CaptureQueue.Reset();
+	for (const FString& CameraName : GetCameraNames())
+	{
 		if (bRecordRgb)
 		{
-			if (UTextureRenderTarget2D* RenderTarget = RgbTargets.FindRef(CameraName))
-			{
-				TArray<FColor> Pixels;
-				if (FRenderTarget* RenderTargetResource = RenderTarget->GameThread_GetRenderTargetResource())
-				{
-					if (RenderTargetResource->ReadPixels(Pixels))
-					{
-						RawWriter->AppendRgbFrame(CameraName, Pixels, FrameIndex);
-					}
-				}
-			}
+			FScheduledCapture Entry;
+			Entry.CameraName = CameraName;
+			Entry.bIsDepth = false;
+			CaptureQueue.Add(Entry);
 		}
-
 		if (bRecordDepth)
 		{
-			if (UTextureRenderTarget2D* RenderTarget = DepthTargets.FindRef(CameraName))
+			FScheduledCapture Entry;
+			Entry.CameraName = CameraName;
+			Entry.bIsDepth = true;
+			CaptureQueue.Add(Entry);
+		}
+	}
+}
+
+void UGo2EpisodeRecorderComponent::DispatchQueuedCaptures()
+{
+	AUeSimGo2Character* Character = GetGo2Character();
+	if (!Character || !RawWriter)
+	{
+		CaptureQueue.Reset();
+		return;
+	}
+
+	const int32 NumToDispatch = FMath::Min(CapturesPerTick, CaptureQueue.Num());
+	for (int32 i = 0; i < NumToDispatch; ++i)
+	{
+		const FScheduledCapture& Entry = CaptureQueue[i];
+		UCameraComponent* SourceCamera = ResolveSourceCamera(Character, Entry.CameraName);
+
+		if (Entry.bIsDepth)
+		{
+			if (USceneCaptureComponent2D* Capture = DepthCaptures.FindRef(Entry.CameraName))
 			{
-				TArray<FLinearColor> LinearPixels;
-				if (FRenderTarget* RenderTargetResource = RenderTarget->GameThread_GetRenderTargetResource())
+				if (SourceCamera)
 				{
-					if (RenderTargetResource->ReadLinearColorPixels(LinearPixels))
-					{
-						TArray<uint16> DepthPixels;
-						DepthPixels.Reserve(LinearPixels.Num());
-						for (const FLinearColor& Pixel : LinearPixels)
-						{
-							DepthPixels.Add(static_cast<uint16>(FMath::Clamp(FMath::RoundToInt(Pixel.R), 0, 65535)));
-						}
-						RawWriter->AppendDepthFrame(CameraName, DepthPixels, CaptureWidth, CaptureHeight, FrameIndex);
-					}
+					Capture->FOVAngle = SourceCamera->FieldOfView;
 				}
+				Capture->CaptureScene();
+			}
+			if (UTextureRenderTarget2D* RenderTarget = DepthTargets.FindRef(Entry.CameraName))
+			{
+				EnqueueAsyncReadback(RenderTarget, Entry.CameraName, FrameIndex, true);
+			}
+		}
+		else
+		{
+			if (USceneCaptureComponent2D* Capture = RgbCaptures.FindRef(Entry.CameraName))
+			{
+				if (SourceCamera)
+				{
+					Capture->FOVAngle = SourceCamera->FieldOfView;
+				}
+				Capture->CaptureScene();
+			}
+			if (UTextureRenderTarget2D* RenderTarget = RgbTargets.FindRef(Entry.CameraName))
+			{
+				EnqueueAsyncReadback(RenderTarget, Entry.CameraName, FrameIndex, false);
 			}
 		}
 	}
 
-	RawWriter->AppendFrame(FrameObject);
-	++FrameIndex;
+	CaptureQueue.RemoveAt(0, NumToDispatch);
+
+	// All captures for this sample dispatched — advance the frame index.
+	if (CaptureQueue.Num() == 0)
+	{
+		++FrameIndex;
+	}
+}
+
+void UGo2EpisodeRecorderComponent::EnqueueAsyncReadback(UTextureRenderTarget2D* RenderTarget, const FString& CameraName, int64 InFrameIndex, bool bIsDepth)
+{
+	if (!RenderTarget)
+	{
+		return;
+	}
+
+	FTextureRenderTargetResource* RTResource = RenderTarget->GameThread_GetRenderTargetResource();
+	if (!RTResource)
+	{
+		return;
+	}
+
+	FRHIGPUTextureReadback* Readback = new FRHIGPUTextureReadback(FName(*FString::Printf(TEXT("Go2Readback_%s_%lld_%s"), *CameraName, InFrameIndex, bIsDepth ? TEXT("d") : TEXT("c"))));
+
+	FGo2PendingReadback Pending;
+	Pending.Readback = Readback;
+	Pending.CameraName = CameraName;
+	Pending.FrameIndex = InFrameIndex;
+	Pending.Width = CaptureWidth;
+	Pending.Height = CaptureHeight;
+	Pending.bIsDepth = bIsDepth;
+	PendingReadbacks.Add(Pending);
+
+	// Issue the copy on the render thread.
+	FTextureRHIRef TextureRHI = RTResource->GetRenderTargetTexture();
+	ENQUEUE_RENDER_COMMAND(Go2AsyncReadback)(
+		[Readback, TextureRHI](FRHICommandListImmediate& RHICmdList)
+		{
+			if (TextureRHI.IsValid())
+			{
+				Readback->EnqueueCopy(RHICmdList, TextureRHI);
+			}
+		});
+}
+
+void UGo2EpisodeRecorderComponent::PollReadbacks()
+{
+	if (!RawWriter)
+	{
+		return;
+	}
+
+	for (int32 i = PendingReadbacks.Num() - 1; i >= 0; --i)
+	{
+		FGo2PendingReadback& Pending = PendingReadbacks[i];
+		if (!Pending.Readback->IsReady())
+		{
+			continue;
+		}
+
+		// Lock the data, copy pixels, then enqueue background write.
+		int32 RowPitchInPixels = 0;
+		const void* MappedData = Pending.Readback->Lock(RowPitchInPixels);
+		if (MappedData)
+		{
+			if (Pending.bIsDepth)
+			{
+				// Depth render target is R16f — memcpy raw float16 data.
+				// Conversion to uint16 happens on the background write thread.
+				const int32 NumPixels = Pending.Width * Pending.Height;
+				TArray<FFloat16> RawDepth;
+				RawDepth.SetNumUninitialized(NumPixels);
+
+				const FFloat16* SrcRow = static_cast<const FFloat16*>(MappedData);
+				for (int32 y = 0; y < Pending.Height; ++y)
+				{
+					FMemory::Memcpy(
+						RawDepth.GetData() + y * Pending.Width,
+						SrcRow + y * RowPitchInPixels,
+						Pending.Width * sizeof(FFloat16));
+				}
+
+				RawWriter->EnqueueDepthWriteRaw(Pending.CameraName, MoveTemp(RawDepth), Pending.Width, Pending.Height, Pending.FrameIndex);
+			}
+			else
+			{
+				// RGB render target is RGBA8 — read as FColor (BGRA).
+				const int32 NumPixels = Pending.Width * Pending.Height;
+				TArray<FColor> Pixels;
+				Pixels.SetNumUninitialized(NumPixels);
+
+				const FColor* SrcRow = static_cast<const FColor*>(MappedData);
+				for (int32 y = 0; y < Pending.Height; ++y)
+				{
+					const FColor* SrcPixel = SrcRow + y * RowPitchInPixels;
+					FColor* DstPixel = Pixels.GetData() + y * Pending.Width;
+					FMemory::Memcpy(DstPixel, SrcPixel, Pending.Width * sizeof(FColor));
+				}
+
+				RawWriter->EnqueueRgbWrite(Pending.CameraName, MoveTemp(Pixels), Pending.FrameIndex);
+			}
+		}
+
+		Pending.Readback->Unlock();
+		delete Pending.Readback;
+		PendingReadbacks.RemoveAtSwap(i);
+	}
+}
+
+void UGo2EpisodeRecorderComponent::FlushReadbacks()
+{
+	if (!RawWriter)
+	{
+		// Just clean up readback objects.
+		for (FGo2PendingReadback& Pending : PendingReadbacks)
+		{
+			delete Pending.Readback;
+		}
+		PendingReadbacks.Empty();
+		return;
+	}
+
+	// Spin-wait for all pending readbacks to complete.
+	while (PendingReadbacks.Num() > 0)
+	{
+		// Give the render thread a chance to process.
+		FlushRenderingCommands();
+		PollReadbacks();
+	}
 }
 
 void UGo2EpisodeRecorderComponent::AppendEvent(const FString& EventType, const TSharedPtr<FJsonObject>& Payload)
@@ -503,7 +736,7 @@ UTextureRenderTarget2D* UGo2EpisodeRecorderComponent::CreateRenderTarget(const F
 	}
 
 	RenderTarget->ClearColor = FLinearColor::Black;
-	RenderTarget->RenderTargetFormat = bIsDepth ? RTF_RGBA16f : RTF_RGBA8;
+	RenderTarget->RenderTargetFormat = bIsDepth ? RTF_R16f : RTF_RGBA8;
 	RenderTarget->InitAutoFormat(CaptureWidth, CaptureHeight);
 	RenderTarget->UpdateResourceImmediate(true);
 	return RenderTarget;

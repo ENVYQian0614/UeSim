@@ -2,6 +2,7 @@
 
 #include "CoreMinimal.h"
 #include "Components/ActorComponent.h"
+#include "RHIGPUReadback.h"
 #include "Recording/Go2RawEpisodeWriter.h"
 #include "Go2EpisodeRecorderComponent.generated.h"
 
@@ -9,6 +10,17 @@ class AUeSimGo2Character;
 class UCameraComponent;
 class USceneCaptureComponent2D;
 class UTextureRenderTarget2D;
+
+/** One in-flight async GPU readback. */
+struct FGo2PendingReadback
+{
+	FRHIGPUTextureReadback* Readback = nullptr;
+	FString CameraName;
+	int64 FrameIndex = 0;
+	int32 Width = 0;
+	int32 Height = 0;
+	bool bIsDepth = false;
+};
 
 UCLASS(ClassGroup=(Go2), meta=(BlueprintSpawnableComponent))
 class UESIM_API UGo2EpisodeRecorderComponent : public UActorComponent
@@ -62,11 +74,30 @@ protected:
 	bool bRecordDepth = true;
 
 private:
+	/** Maximum number of pending GPU readbacks before we skip a sample. */
+	static constexpr int32 MaxPendingReadbacks = 24;
+
+	/** How many CaptureScene() calls to issue per game tick (temporal distribution). */
+	static constexpr int32 CapturesPerTick = 2;
+
+	/** One scheduled capture waiting to be dispatched. */
+	struct FScheduledCapture
+	{
+		FString CameraName;
+		bool bIsDepth = false;
+	};
+
 	AUeSimGo2Character* GetGo2Character() const;
 	bool EnsureCaptureSetup();
 	void ResetCaptureSetup();
-	void ConfigureCaptureComponent(USceneCaptureComponent2D* CaptureComponent, UCameraComponent* SourceCamera, UTextureRenderTarget2D* RenderTarget) const;
-	void CaptureSample();
+	void ConfigureCaptureComponent(USceneCaptureComponent2D* CaptureComponent, UCameraComponent* SourceCamera, UTextureRenderTarget2D* RenderTarget, bool bIsDepth) const;
+
+	/** Prepare metadata and populate capture queue for a new sample. */
+	void BeginSample();
+
+	/** Dispatch up to CapturesPerTick queued captures. */
+	void DispatchQueuedCaptures();
+
 	void AppendEvent(const FString& EventType, const TSharedPtr<FJsonObject>& Payload = nullptr);
 	TSharedRef<FJsonObject> BuildEpisodeMeta() const;
 	TArray<TSharedPtr<FJsonValue>> BuildPoseArray(const FTransform& Transform) const;
@@ -76,6 +107,15 @@ private:
 	float GetSampleInterval() const;
 	USceneCaptureComponent2D* CreateCaptureComponent(const FString& ComponentName, UCameraComponent* SourceCamera, bool bIsDepth);
 	UTextureRenderTarget2D* CreateRenderTarget(const FString& AssetName, bool bIsDepth) const;
+
+	/** Enqueue an async GPU readback for a render target. */
+	void EnqueueAsyncReadback(UTextureRenderTarget2D* RenderTarget, const FString& CameraName, int64 InFrameIndex, bool bIsDepth);
+
+	/** Poll pending readbacks — process any that have completed (non-blocking). */
+	void PollReadbacks();
+
+	/** Block until all pending readbacks complete and process them. */
+	void FlushReadbacks();
 
 	float SampleAccumulator = 0.0f;
 	int64 FrameIndex = 0;
@@ -90,4 +130,10 @@ private:
 	TMap<FString, TObjectPtr<USceneCaptureComponent2D>> DepthCaptures;
 	TMap<FString, TObjectPtr<UTextureRenderTarget2D>> RgbTargets;
 	TMap<FString, TObjectPtr<UTextureRenderTarget2D>> DepthTargets;
+
+	/** In-flight GPU readbacks waiting to complete. */
+	TArray<FGo2PendingReadback> PendingReadbacks;
+
+	/** Captures scheduled for the current sample, dispatched over multiple ticks. */
+	TArray<FScheduledCapture> CaptureQueue;
 };

@@ -1,13 +1,23 @@
 #include "Recording/Go2RecordingControlSubsystem.h"
 
+#include "Camera/CameraComponent.h"
+#include "Components/SceneCaptureComponent2D.h"
+#include "Engine/Engine.h"
+#include "Engine/GameViewportClient.h"
+#include "Engine/TextureRenderTarget2D.h"
 #include "Framework/Application/IInputProcessor.h"
 #include "Framework/Application/SlateApplication.h"
 #include "GameFramework/PlayerController.h"
 #include "HAL/FileManager.h"
+#include "InputCoreTypes.h"
 #include "Kismet/GameplayStatics.h"
+#include "Misc/FileHelper.h"
+#include "Misc/Paths.h"
 #include "Player/UeSimGo2Character.h"
 #include "Recording/Go2EpisodeRecorderComponent.h"
 #include "Stats/Stats.h"
+#include "Styling/CoreStyle.h"
+#include "Widgets/Images/SImage.h"
 #include "Widgets/Input/SButton.h"
 #include "Widgets/Input/SEditableTextBox.h"
 #include "Widgets/Layout/SBorder.h"
@@ -16,12 +26,31 @@
 #include "Widgets/SBoxPanel.h"
 #include "Widgets/SOverlay.h"
 #include "Widgets/Text/STextBlock.h"
-#include "Engine/Engine.h"
-#include "Engine/GameViewportClient.h"
-#include "InputCoreTypes.h"
-#include "Misc/FileHelper.h"
-#include "Misc/Paths.h"
-#include "Styling/CoreStyle.h"
+
+namespace
+{
+	struct FPreviewResolution
+	{
+		int32 Width;
+		int32 Height;
+		const TCHAR* Label;
+	};
+
+	// 0=Low 1=Mid 2=High 3=Off
+	static const FPreviewResolution PreviewLevels[] =
+	{
+		{160, 120, TEXT("160x120")},
+		{320, 240, TEXT("320x240")},
+		{640, 480, TEXT("640x480")},
+		{0, 0, TEXT("OFF")},
+	};
+
+	static constexpr int32 NumPreviewLevels = UE_ARRAY_COUNT(PreviewLevels);
+
+	// Display size of the preview window in the overlay (pixels).
+	static constexpr float PreviewDisplayWidth = 200.0f;
+	static constexpr float PreviewDisplayHeight = 150.0f;
+}
 
 class FGo2RecordingInputProcessor : public IInputProcessor
 {
@@ -85,6 +114,18 @@ public:
 			return true;
 		}
 
+		if (Key == EKeys::One)
+		{
+			Subsystem->CycleLeftPreview();
+			return true;
+		}
+
+		if (Key == EKeys::Two)
+		{
+			Subsystem->CycleRightPreview();
+			return true;
+		}
+
 		return false;
 	}
 };
@@ -102,6 +143,7 @@ void UGo2RecordingControlSubsystem::Initialize(FSubsystemCollectionBase& Collect
 	}
 
 	BuildAndAddOverlay();
+	BuildAndAddPreviewOverlay();
 }
 
 void UGo2RecordingControlSubsystem::Deinitialize()
@@ -122,6 +164,8 @@ void UGo2RecordingControlSubsystem::Deinitialize()
 	}
 
 	InputProcessor.Reset();
+	CleanupPreviewCaptures();
+	RemovePreviewOverlay();
 	RemoveOverlay();
 	Super::Deinitialize();
 }
@@ -139,6 +183,14 @@ void UGo2RecordingControlSubsystem::Tick(float DeltaTime)
 	{
 		BuildAndAddOverlay();
 	}
+
+	if (!PreviewOverlayWidget.IsValid())
+	{
+		BuildAndAddPreviewOverlay();
+	}
+
+	// Lazily create preview capture components once a character exists.
+	EnsurePreviewCaptures();
 
 	if (!bDialogOpen)
 	{
@@ -318,6 +370,18 @@ void UGo2RecordingControlSubsystem::CycleCaptureResolution()
 	UpdateSettingsUI();
 }
 
+void UGo2RecordingControlSubsystem::CycleLeftPreview()
+{
+	LeftPreviewLevel = (LeftPreviewLevel + 1) % NumPreviewLevels;
+	UpdatePreviewCapture(true, LeftPreviewLevel);
+}
+
+void UGo2RecordingControlSubsystem::CycleRightPreview()
+{
+	RightPreviewLevel = (RightPreviewLevel + 1) % NumPreviewLevels;
+	UpdatePreviewCapture(false, RightPreviewLevel);
+}
+
 FReply UGo2RecordingControlSubsystem::OnSubtaskDialogConfirm()
 {
 	SubtaskNames.Empty();
@@ -490,7 +554,7 @@ void UGo2RecordingControlSubsystem::BuildAndAddOverlay()
 			.ColorAndOpacity(FSlateColor(Gray))
 			.ShadowColorAndOpacity(Shadow)
 			.ShadowOffset(FVector2D(1.0f, 1.0f))
-			.Text(FText::FromString(TEXT("[J] Video Only   [K] Video+Task   [L] Mark Split   [N] Discard   [5] FPS   [6] Size")))
+			.Text(FText::FromString(TEXT("[J] Video Only   [K] Video+Task   [L] Mark Split   [N] Discard   [5] FPS   [6] Size   [1] Left Cam   [2] Right Cam")))
 		]
 		+ SVerticalBox::Slot().AutoHeight().HAlign(HAlign_Center)
 		[
@@ -545,6 +609,262 @@ void UGo2RecordingControlSubsystem::RemoveOverlay()
 	VideoStatusLabel.Reset();
 	TaskStatusLabel.Reset();
 	SplitCountLabel.Reset();
+}
+
+void UGo2RecordingControlSubsystem::BuildAndAddPreviewOverlay()
+{
+	if (!GEngine || !GEngine->GameViewport || PreviewOverlayWidget.IsValid())
+	{
+		return;
+	}
+
+	const FSlateFontInfo SmallFont = FCoreStyle::GetDefaultFontStyle("Regular", 9);
+	const FLinearColor Shadow(0.0f, 0.0f, 0.0f, 1.0f);
+
+	// Initialize brushes.
+	LeftPreviewBrush = FSlateBrush();
+	LeftPreviewBrush.ImageSize = FVector2D(PreviewDisplayWidth, PreviewDisplayHeight);
+	LeftPreviewBrush.DrawAs = ESlateBrushDrawType::Image;
+	if (LeftPreviewTarget)
+	{
+		LeftPreviewBrush.SetResourceObject(LeftPreviewTarget);
+	}
+
+	RightPreviewBrush = FSlateBrush();
+	RightPreviewBrush.ImageSize = FVector2D(PreviewDisplayWidth, PreviewDisplayHeight);
+	RightPreviewBrush.DrawAs = ESlateBrushDrawType::Image;
+	if (RightPreviewTarget)
+	{
+		RightPreviewBrush.SetResourceObject(RightPreviewTarget);
+	}
+
+	const bool bLeftVisible = LeftPreviewLevel < 3;
+	const bool bRightVisible = RightPreviewLevel < 3;
+
+	SAssignNew(PreviewOverlayWidget, SOverlay)
+	// Left preview — left side, upper area.
+	+ SOverlay::Slot()
+	.HAlign(HAlign_Left)
+	.VAlign(VAlign_Top)
+	.Padding(FMargin(10.0f, 250.0f, 0.0f, 0.0f))
+	[
+		SNew(SVerticalBox)
+		.Visibility_Lambda([this]() { return LeftPreviewLevel < 3 ? EVisibility::SelfHitTestInvisible : EVisibility::Collapsed; })
+		+ SVerticalBox::Slot().AutoHeight()
+		[
+			SNew(SBorder)
+			.BorderImage(FCoreStyle::Get().GetBrush("WhiteBrush"))
+			.BorderBackgroundColor(FLinearColor(0.0f, 0.0f, 0.0f, 0.6f))
+			.Padding(FMargin(2.0f))
+			[
+				SNew(SBox)
+				.WidthOverride(PreviewDisplayWidth)
+				.HeightOverride(PreviewDisplayHeight)
+				[
+					SAssignNew(LeftPreviewImage, SImage)
+					.Image(&LeftPreviewBrush)
+				]
+			]
+		]
+		+ SVerticalBox::Slot().AutoHeight().HAlign(HAlign_Center).Padding(0.0f, 2.0f, 0.0f, 0.0f)
+		[
+			SAssignNew(LeftPreviewLabel, STextBlock)
+			.Font(SmallFont)
+			.ColorAndOpacity(FSlateColor(FLinearColor(0.8f, 0.8f, 0.8f, 1.0f)))
+			.ShadowColorAndOpacity(Shadow)
+			.ShadowOffset(FVector2D(1.0f, 1.0f))
+			.Text(FText::FromString(FString::Printf(TEXT("Left [1] %s"), PreviewLevels[LeftPreviewLevel].Label)))
+		]
+	]
+	// Right preview — right side, upper area.
+	+ SOverlay::Slot()
+	.HAlign(HAlign_Right)
+	.VAlign(VAlign_Top)
+	.Padding(FMargin(0.0f, 250.0f, 10.0f, 0.0f))
+	[
+		SNew(SVerticalBox)
+		.Visibility_Lambda([this]() { return RightPreviewLevel < 3 ? EVisibility::SelfHitTestInvisible : EVisibility::Collapsed; })
+		+ SVerticalBox::Slot().AutoHeight()
+		[
+			SNew(SBorder)
+			.BorderImage(FCoreStyle::Get().GetBrush("WhiteBrush"))
+			.BorderBackgroundColor(FLinearColor(0.0f, 0.0f, 0.0f, 0.6f))
+			.Padding(FMargin(2.0f))
+			[
+				SNew(SBox)
+				.WidthOverride(PreviewDisplayWidth)
+				.HeightOverride(PreviewDisplayHeight)
+				[
+					SAssignNew(RightPreviewImage, SImage)
+					.Image(&RightPreviewBrush)
+				]
+			]
+		]
+		+ SVerticalBox::Slot().AutoHeight().HAlign(HAlign_Center).Padding(0.0f, 2.0f, 0.0f, 0.0f)
+		[
+			SAssignNew(RightPreviewLabel, STextBlock)
+			.Font(SmallFont)
+			.ColorAndOpacity(FSlateColor(FLinearColor(0.8f, 0.8f, 0.8f, 1.0f)))
+			.ShadowColorAndOpacity(Shadow)
+			.ShadowOffset(FVector2D(1.0f, 1.0f))
+			.Text(FText::FromString(FString::Printf(TEXT("Right [2] %s"), PreviewLevels[RightPreviewLevel].Label)))
+		]
+	];
+
+	GEngine->GameViewport->AddViewportWidgetContent(PreviewOverlayWidget.ToSharedRef(), 50);
+}
+
+void UGo2RecordingControlSubsystem::RemovePreviewOverlay()
+{
+	if (GEngine && GEngine->GameViewport && PreviewOverlayWidget.IsValid())
+	{
+		GEngine->GameViewport->RemoveViewportWidgetContent(PreviewOverlayWidget.ToSharedRef());
+	}
+
+	PreviewOverlayWidget.Reset();
+	LeftPreviewImage.Reset();
+	RightPreviewImage.Reset();
+	LeftPreviewLabel.Reset();
+	RightPreviewLabel.Reset();
+}
+
+void UGo2RecordingControlSubsystem::EnsurePreviewCaptures()
+{
+	AUeSimGo2Character* Character = GetControlledCharacter();
+	if (!Character)
+	{
+		return;
+	}
+
+	// Create left preview capture if not yet created.
+	if (!LeftPreviewCapture)
+	{
+		UCameraComponent* LeftCamera = Character->GetLeftCamera();
+		if (LeftCamera)
+		{
+			const FPreviewResolution& Res = PreviewLevels[LeftPreviewLevel];
+
+			LeftPreviewTarget = NewObject<UTextureRenderTarget2D>(Character, TEXT("LeftPreviewRT"));
+			LeftPreviewTarget->ClearColor = FLinearColor::Black;
+			LeftPreviewTarget->RenderTargetFormat = RTF_RGBA8;
+			LeftPreviewTarget->InitAutoFormat(Res.Width > 0 ? Res.Width : 160, Res.Height > 0 ? Res.Height : 120);
+			LeftPreviewTarget->UpdateResourceImmediate(true);
+
+			LeftPreviewCapture = NewObject<USceneCaptureComponent2D>(Character, TEXT("LeftPreviewCapture"));
+			LeftPreviewCapture->SetupAttachment(LeftCamera);
+			LeftPreviewCapture->RegisterComponent();
+			LeftPreviewCapture->AttachToComponent(LeftCamera, FAttachmentTransformRules::SnapToTargetNotIncludingScale);
+			LeftPreviewCapture->SetRelativeLocation(FVector::ZeroVector);
+			LeftPreviewCapture->SetRelativeRotation(FRotator::ZeroRotator);
+			LeftPreviewCapture->TextureTarget = LeftPreviewTarget;
+			LeftPreviewCapture->CaptureSource = ESceneCaptureSource::SCS_FinalColorLDR;
+			LeftPreviewCapture->bCaptureEveryFrame = (LeftPreviewLevel < 3);
+			LeftPreviewCapture->bCaptureOnMovement = false;
+			LeftPreviewCapture->FOVAngle = LeftCamera->FieldOfView;
+			LeftPreviewCapture->PrimitiveRenderMode = ESceneCapturePrimitiveRenderMode::PRM_RenderScenePrimitives;
+
+			LeftPreviewBrush.SetResourceObject(LeftPreviewTarget);
+		}
+	}
+
+	// Create right preview capture if not yet created.
+	if (!RightPreviewCapture)
+	{
+		UCameraComponent* RightCamera = Character->GetRightCamera();
+		if (RightCamera)
+		{
+			const FPreviewResolution& Res = PreviewLevels[RightPreviewLevel];
+
+			RightPreviewTarget = NewObject<UTextureRenderTarget2D>(Character, TEXT("RightPreviewRT"));
+			RightPreviewTarget->ClearColor = FLinearColor::Black;
+			RightPreviewTarget->RenderTargetFormat = RTF_RGBA8;
+			RightPreviewTarget->InitAutoFormat(Res.Width > 0 ? Res.Width : 160, Res.Height > 0 ? Res.Height : 120);
+			RightPreviewTarget->UpdateResourceImmediate(true);
+
+			RightPreviewCapture = NewObject<USceneCaptureComponent2D>(Character, TEXT("RightPreviewCapture"));
+			RightPreviewCapture->SetupAttachment(RightCamera);
+			RightPreviewCapture->RegisterComponent();
+			RightPreviewCapture->AttachToComponent(RightCamera, FAttachmentTransformRules::SnapToTargetNotIncludingScale);
+			RightPreviewCapture->SetRelativeLocation(FVector::ZeroVector);
+			RightPreviewCapture->SetRelativeRotation(FRotator::ZeroRotator);
+			RightPreviewCapture->TextureTarget = RightPreviewTarget;
+			RightPreviewCapture->CaptureSource = ESceneCaptureSource::SCS_FinalColorLDR;
+			RightPreviewCapture->bCaptureEveryFrame = (RightPreviewLevel < 3);
+			RightPreviewCapture->bCaptureOnMovement = false;
+			RightPreviewCapture->FOVAngle = RightCamera->FieldOfView;
+			RightPreviewCapture->PrimitiveRenderMode = ESceneCapturePrimitiveRenderMode::PRM_RenderScenePrimitives;
+
+			RightPreviewBrush.SetResourceObject(RightPreviewTarget);
+		}
+	}
+
+	// Keep FOV in sync with camera.
+	if (LeftPreviewCapture)
+	{
+		if (UCameraComponent* LeftCamera = Character->GetLeftCamera())
+		{
+			LeftPreviewCapture->FOVAngle = LeftCamera->FieldOfView;
+		}
+	}
+	if (RightPreviewCapture)
+	{
+		if (UCameraComponent* RightCamera = Character->GetRightCamera())
+		{
+			RightPreviewCapture->FOVAngle = RightCamera->FieldOfView;
+		}
+	}
+}
+
+void UGo2RecordingControlSubsystem::UpdatePreviewCapture(bool bIsLeft, int32 Level)
+{
+	USceneCaptureComponent2D* Capture = bIsLeft ? LeftPreviewCapture.Get() : RightPreviewCapture.Get();
+	UTextureRenderTarget2D* Target = bIsLeft ? LeftPreviewTarget.Get() : RightPreviewTarget.Get();
+	FSlateBrush& Brush = bIsLeft ? LeftPreviewBrush : RightPreviewBrush;
+	TSharedPtr<STextBlock>& Label = bIsLeft ? LeftPreviewLabel : RightPreviewLabel;
+
+	const FPreviewResolution& Res = PreviewLevels[Level];
+	const bool bVisible = Level < 3;
+
+	if (Capture)
+	{
+		Capture->bCaptureEveryFrame = bVisible;
+	}
+
+	// Resize render target if switching between resolution levels.
+	if (bVisible && Target && Capture)
+	{
+		Target->InitAutoFormat(Res.Width, Res.Height);
+		Target->UpdateResourceImmediate(true);
+		Capture->TextureTarget = Target;
+		Brush.SetResourceObject(Target);
+		Brush.ImageSize = FVector2D(PreviewDisplayWidth, PreviewDisplayHeight);
+	}
+
+	// Update label.
+	if (Label.IsValid())
+	{
+		const TCHAR* Side = bIsLeft ? TEXT("Left [1]") : TEXT("Right [2]");
+		Label->SetText(FText::FromString(FString::Printf(TEXT("%s %s"), Side, Res.Label)));
+	}
+}
+
+void UGo2RecordingControlSubsystem::CleanupPreviewCaptures()
+{
+	if (LeftPreviewCapture)
+	{
+		LeftPreviewCapture->DestroyComponent();
+		LeftPreviewCapture = nullptr;
+	}
+	if (RightPreviewCapture)
+	{
+		RightPreviewCapture->DestroyComponent();
+		RightPreviewCapture = nullptr;
+	}
+
+	LeftPreviewBrush.SetResourceObject(nullptr);
+	RightPreviewBrush.SetResourceObject(nullptr);
+	LeftPreviewTarget = nullptr;
+	RightPreviewTarget = nullptr;
 }
 
 void UGo2RecordingControlSubsystem::UpdateUIState()

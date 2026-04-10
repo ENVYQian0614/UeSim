@@ -19,3 +19,5 @@ Thumbs.db
 # Compiled shaders
 *.ush.hlsl
 *.usf.hlsl
+
+Plugins

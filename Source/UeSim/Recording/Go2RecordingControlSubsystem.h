@@ -2,14 +2,18 @@
 
 #include "CoreMinimal.h"
 #include "Input/Reply.h"
+#include "Styling/SlateBrush.h"
 #include "Subsystems/GameInstanceSubsystem.h"
 #include "Tickable.h"
 #include "Go2RecordingControlSubsystem.generated.h"
 
 class SEditableTextBox;
+class SImage;
 class STextBlock;
 class SWidget;
 class FGo2RecordingInputProcessor;
+class USceneCaptureComponent2D;
+class UTextureRenderTarget2D;
 
 UCLASS()
 class UESIM_API UGo2RecordingControlSubsystem
@@ -43,6 +47,9 @@ public:
 	void CycleCaptureResolution();
 	FReply OnSubtaskDialogConfirm();
 
+	void CycleLeftPreview();
+	void CycleRightPreview();
+
 private:
 	void BuildAndAddOverlay();
 	void RemoveOverlay();
@@ -51,6 +58,12 @@ private:
 	void ShowSubtaskNamingDialog();
 	void CloseSubtaskDialog();
 	void SaveTaskInfo();
+
+	void BuildAndAddPreviewOverlay();
+	void RemovePreviewOverlay();
+	void EnsurePreviewCaptures();
+	void UpdatePreviewCapture(bool bIsLeft, int32 Level);
+	void CleanupPreviewCaptures();
 
 	class AUeSimGo2Character* GetControlledCharacter() const;
 	class UGo2EpisodeRecorderComponent* GetRecorderComponent() const;
@@ -89,4 +102,25 @@ private:
 
 	TSharedPtr<SWidget> DialogOverlayWidget;
 	TArray<TSharedPtr<SEditableTextBox>> SubtaskTextBoxes;
+
+	// Camera preview state: 0=Low 1=Mid 2=High 3=Off
+	int32 LeftPreviewLevel = 0;
+	int32 RightPreviewLevel = 0;
+
+	TSharedPtr<SWidget> PreviewOverlayWidget;
+	TSharedPtr<SImage> LeftPreviewImage;
+	TSharedPtr<SImage> RightPreviewImage;
+	TSharedPtr<STextBlock> LeftPreviewLabel;
+	TSharedPtr<STextBlock> RightPreviewLabel;
+	FSlateBrush LeftPreviewBrush;
+	FSlateBrush RightPreviewBrush;
+
+	UPROPERTY()
+	TObjectPtr<USceneCaptureComponent2D> LeftPreviewCapture;
+	UPROPERTY()
+	TObjectPtr<USceneCaptureComponent2D> RightPreviewCapture;
+	UPROPERTY()
+	TObjectPtr<UTextureRenderTarget2D> LeftPreviewTarget;
+	UPROPERTY()
+	TObjectPtr<UTextureRenderTarget2D> RightPreviewTarget;
 };
